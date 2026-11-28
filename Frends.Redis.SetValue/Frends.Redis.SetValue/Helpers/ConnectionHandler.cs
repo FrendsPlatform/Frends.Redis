@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
-using System.Linq;
 using System.Runtime.Caching;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
@@ -15,8 +14,8 @@ namespace Frends.Redis.SetValue.Helpers;
 
 internal static class ConnectionHandler
 {
-    private static readonly object Sync = new();
-    private static readonly Lazy<DefaultAzureCredential> Credential = new(() => new DefaultAzureCredential());
+    private static readonly object Sync = new object();
+    private static readonly Lazy<DefaultAzureCredential> Credential = new Lazy<DefaultAzureCredential>(() => new DefaultAzureCredential());
 
     private static MemoryCache cache;
 
@@ -63,11 +62,20 @@ internal static class ConnectionHandler
             if (entry == null)
             {
                 // Lazy ensures that concurrent first calls start only one connect.
-                entry = new CacheEntry(new Lazy<Task<ConnectionMultiplexer>>(() => CreateAsync(connection)));
-                cache.Set(key, entry, CreatePolicy());
+                entry = new CacheEntry(key, new Lazy<Task<ConnectionMultiplexer>>(() => CreateAsync(connection)))
+                {
+                    ActiveUsers = 1,
+                };
+                cache.Set(key, entry, CreatePolicy(cache, isActive: true));
             }
-
-            entry.ActiveUsers++;
+            else
+            {
+                entry.ActiveUsers++;
+                if (entry.ActiveUsers == 1)
+                {
+                    cache.Set(key, entry, CreatePolicy(cache, isActive: true));
+                }
+            }
         }
 
         try
@@ -81,8 +89,9 @@ internal static class ConnectionHandler
             lock (Sync)
             {
                 entry.ActiveUsers--;
-                if (ReferenceEquals(cache.Get(key), entry))
+                if (cache != null && ReferenceEquals(cache.Get(key), entry))
                 {
+                    entry.Evicted = true;
                     cache.Remove(key);
                 }
             }
@@ -94,8 +103,7 @@ internal static class ConnectionHandler
     // For tests only: dispose and forget all cached connections.
     internal static async Task ResetAsync()
     {
-        await DisposeCachedConnectionsAsync().ConfigureAwait(false);
-        IdleTimeout = TimeSpan.FromHours(1);
+        await DisposeCachedConnectionsAsync(resetIdleTimeout: true).ConfigureAwait(false);
     }
 
     internal static void OnUnloading(AssemblyLoadContext context)
@@ -114,7 +122,16 @@ internal static class ConnectionHandler
         lock (Sync)
         {
             entry.ActiveUsers--;
-            dispose = entry.Evicted && entry.ActiveUsers == 0;
+            dispose = entry.Evicted && entry.ActiveUsers == 0 && !entry.DisposalStarted;
+            if (dispose)
+            {
+                entry.DisposalStarted = true;
+            }
+            else if (!entry.Evicted && entry.ActiveUsers == 0 &&
+                cache != null && ReferenceEquals(cache.Get(entry.Key), entry))
+            {
+                cache.Set(entry.Key, entry, CreatePolicy(cache, isActive: false));
+            }
         }
 
         if (dispose)
@@ -123,23 +140,38 @@ internal static class ConnectionHandler
         }
     }
 
-    private static async Task DisposeCachedConnectionsAsync()
+    private static async Task DisposeCachedConnectionsAsync(bool resetIdleTimeout = false)
     {
-        List<CacheEntry> entries;
+        MemoryCache detachedCache;
+        List<CacheEntry> entriesToDispose;
 
         lock (Sync)
         {
-            entries = cache?.Select(x => (CacheEntry)x.Value).ToList() ?? new List<CacheEntry>();
-            foreach (var entry in entries)
+            detachedCache = cache;
+            cache = null;
+            if (resetIdleTimeout)
             {
-                entry.Evicted = true;
+                IdleTimeout = TimeSpan.FromHours(1);
             }
 
-            cache?.Dispose();
-            cache = null;
+            entriesToDispose = new List<CacheEntry>();
+            if (detachedCache != null)
+            {
+                foreach (var item in detachedCache)
+                {
+                    var entry = (CacheEntry)item.Value;
+                    entry.Evicted = true;
+                    if (entry.ActiveUsers == 0 && !entry.DisposalStarted)
+                    {
+                        entry.DisposalStarted = true;
+                        entriesToDispose.Add(entry);
+                    }
+                }
+            }
         }
 
-        foreach (var entry in entries)
+        detachedCache?.Dispose();
+        foreach (var entry in entriesToDispose)
         {
             await DisposeAsync(entry).ConfigureAwait(false);
         }
@@ -150,17 +182,22 @@ internal static class ConnectionHandler
         return new MemoryCache("Frends.Redis.SetValue.Connections");
     }
 
-    private static CacheItemPolicy CreatePolicy()
+    private static CacheItemPolicy CreatePolicy(MemoryCache owner, bool isActive)
     {
-        return new CacheItemPolicy
+        var policy = new CacheItemPolicy
         {
-            SlidingExpiration = IdleTimeout,
-            RemovedCallback = OnRemoved,
+            RemovedCallback = args => OnRemoved(owner, args),
         };
+        if (!isActive)
+        {
+            policy.SlidingExpiration = IdleTimeout;
+        }
+
+        return policy;
     }
 
     // Explicit removals are disposed by the code that removed them.
-    private static void OnRemoved(CacheEntryRemovedArguments args)
+    private static void OnRemoved(MemoryCache owner, CacheEntryRemovedArguments args)
     {
         if (args.RemovedReason == CacheEntryRemovedReason.Removed || args.CacheItem.Value is not CacheEntry entry)
         {
@@ -171,9 +208,18 @@ internal static class ConnectionHandler
 
         lock (Sync)
         {
+            if (!ReferenceEquals(cache, owner) || ReferenceEquals(owner.Get(args.CacheItem.Key), entry))
+            {
+                return;
+            }
+
             // A connection that is still in use is disposed when it is released by its last user.
             entry.Evicted = true;
-            dispose = entry.ActiveUsers == 0;
+            dispose = entry.ActiveUsers == 0 && !entry.DisposalStarted;
+            if (dispose)
+            {
+                entry.DisposalStarted = true;
+            }
         }
 
         if (dispose)
@@ -222,15 +268,20 @@ internal static class ConnectionHandler
 
     internal sealed class CacheEntry
     {
-        internal CacheEntry(Lazy<Task<ConnectionMultiplexer>> connection)
+        internal CacheEntry(string key, Lazy<Task<ConnectionMultiplexer>> connection)
         {
+            Key = key;
             Connection = connection;
         }
+
+        internal string Key { get; }
 
         internal Lazy<Task<ConnectionMultiplexer>> Connection { get; }
 
         internal int ActiveUsers { get; set; }
 
         internal bool Evicted { get; set; }
+
+        internal bool DisposalStarted { get; set; }
     }
 }

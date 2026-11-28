@@ -104,8 +104,8 @@ public class ConnectionCacheTests
     [Test]
     public async Task NotCachedConnection_IsOpenedAndDisposedEveryTime()
     {
-        var first = await ConnectionHandler.GetConnectionAsync(uncachedConnection);
-        var second = await ConnectionHandler.GetConnectionAsync(uncachedConnection);
+        await using var first = await ConnectionHandler.GetConnectionAsync(uncachedConnection);
+        await using var second = await ConnectionHandler.GetConnectionAsync(uncachedConnection);
 
         Assert.That(second.Multiplexer, Is.Not.SameAs(first.Multiplexer));
         Assert.That(ConnectionHandler.CachedCount, Is.EqualTo(0));
@@ -175,7 +175,7 @@ public class ConnectionCacheTests
     }
 
     [Test]
-    public async Task ConnectionInUse_IsNotDisposedWhenIdleTimeoutPasses()
+    public async Task IdleTimeoutStartsAfterLastActiveLeaseIsReleased()
     {
         ConnectionHandler.IdleTimeout = TimeSpan.FromMilliseconds(300);
 
@@ -185,12 +185,14 @@ public class ConnectionCacheTests
             multiplexer = redis.Multiplexer;
             await Task.Delay(600);
 
-            // The entry expires from the cache, but the running execution can still use the connection.
             await using var next = await ConnectionHandler.GetConnectionAsync(cachedConnection);
-            Assert.That(next.Multiplexer, Is.Not.SameAs(multiplexer));
+            Assert.That(next.Multiplexer, Is.SameAs(multiplexer));
             Assert.That(multiplexer.IsConnected, Is.True);
         }
 
+        await Task.Delay(600);
+        await using var fresh = await ConnectionHandler.GetConnectionAsync(cachedConnection);
+        Assert.That(fresh.Multiplexer, Is.Not.SameAs(multiplexer));
         await WaitUntil(() => !multiplexer.IsConnected);
         Assert.That(multiplexer.IsConnected, Is.False);
     }
@@ -215,9 +217,29 @@ public class ConnectionCacheTests
     }
 
     [Test]
+    public async Task Reset_DetachesCacheAndDefersDisposalForActiveUsers()
+    {
+        await using var active = await ConnectionHandler.GetConnectionAsync(cachedConnection);
+        var oldMultiplexer = active.Multiplexer;
+
+        await ConnectionHandler.ResetAsync();
+
+        Assert.That(oldMultiplexer.IsConnected, Is.True);
+        await using var replacement = await ConnectionHandler.GetConnectionAsync(cachedConnection);
+        Assert.That(replacement.Multiplexer, Is.Not.SameAs(oldMultiplexer));
+        Assert.That(ConnectionHandler.CachedCount, Is.EqualTo(1));
+
+        await active.DisposeAsync();
+        await WaitUntil(() => !oldMultiplexer.IsConnected);
+
+        Assert.That(replacement.Multiplexer.IsConnected, Is.True);
+        Assert.That(ConnectionHandler.CachedCount, Is.EqualTo(1));
+    }
+
+    [Test]
     public async Task Task_ReusesConnectionWhenCacheConnectionIsEnabled()
     {
-        var input = new Input { Key = "cache-test-key" };
+        var input = new Input { Key = Guid.NewGuid().ToString("N") };
         var options = new Options();
 
         await Seed(input.Key);
@@ -233,7 +255,7 @@ public class ConnectionCacheTests
     [Test]
     public async Task Task_DoesNotCacheConnectionByDefault()
     {
-        var input = new Input { Key = "cache-test-key" };
+        var input = new Input { Key = Guid.NewGuid().ToString("N") };
         var options = new Options();
 
         await Seed(input.Key);
