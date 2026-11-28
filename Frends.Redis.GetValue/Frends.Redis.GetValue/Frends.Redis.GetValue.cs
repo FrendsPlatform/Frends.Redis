@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Linq;
 using System.Threading;
@@ -36,7 +36,7 @@ public static class Redis
             ValidationHandler.Run(input, connection);
 
             await using var redis = await ConnectionHandler.GetConnectionAsync(connection).ConfigureAwait(false);
-            var db = redis.GetDatabase();
+            var db = redis.Multiplexer.GetDatabase();
             RedisType type = await db.KeyTypeAsync(input.Key);
 
             var result = new Result { Success = true };

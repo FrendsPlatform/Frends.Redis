@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.1.0] - 2026-11-27
+
+### Added
+
+- Added Connection.CacheConnection (disabled by default) to reuse the Redis connection between executions. Cached connections are closed after one hour without use.
+
 ## [3.0.0] - 2026-11-09
 
 ### Changed

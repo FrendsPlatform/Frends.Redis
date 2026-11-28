@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Threading;
 using System.Threading.Tasks;
@@ -32,9 +32,8 @@ public static class Redis
         {
             input.Validate();
             connection.Validate();
-            await using var redis =
-                await ConnectionHandler.GetConnectionAsync(connection).ConfigureAwait(false);
-            var db = redis.GetDatabase();
+            await using var redis = await ConnectionHandler.GetConnectionAsync(connection).ConfigureAwait(false);
+            var db = redis.Multiplexer.GetDatabase();
             cancellationToken.ThrowIfCancellationRequested();
             await db.SetValue(input).ConfigureAwait(false);
 

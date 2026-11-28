@@ -33,7 +33,7 @@ public static class Redis
             cancellationToken.ThrowIfCancellationRequested();
 
             await using var redis = await ConnectionHandler.GetConnectionAsync(connection).ConfigureAwait(false);
-            var db = redis.GetDatabase();
+            var db = redis.Multiplexer.GetDatabase();
             var deleted = await db.KeyDeleteAsync(input.Key);
             return new Result(deleted);
         }
