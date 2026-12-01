@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Threading;
@@ -34,7 +34,7 @@ public static class Redis
             cancellationToken.ThrowIfCancellationRequested();
             await using var redis = await ConnectionHandler.GetConnectionAsync(connection).ConfigureAwait(false);
             List<string> keys = [];
-            var server = redis.GetServer(connection.ConnectionString);
+            var server = redis.Multiplexer.GetServer(connection.ConnectionString);
 
             foreach (var key in server.Keys(pattern: input.KeyPattern))
             {
